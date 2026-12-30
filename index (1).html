@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Swing Tag</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{overflow:hidden;background:#111;color:#fff;font-family:sans-serif;touch-action:none;user-select:none}
+canvas#game{position:fixed;inset:0;width:100%;height:100%}
+video{position:fixed;right:8px;bottom:8px;width:160px;border-radius:10px;transform:scaleX(-1);opacity:.8;display:none}
+#hud{position:fixed;left:0;right:0;top:8px;text-align:center;font-size:20px;font-weight:bold;text-shadow:0 2px 4px #000;pointer-events:none}
+#menu{position:fixed;inset:0;background:#102030ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;overflow:auto}
+h1{font-size:40px;color:#ffd23f}
+p{max-width:520px;line-height:1.5}
+button{font-size:20px;padding:14px 28px;border:0;border-radius:14px;background:#ffd23f;color:#111;font-weight:bold}
+button.alt{background:#456;color:#fff;font-size:16px}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="cam" playsinline muted></video>
+<div id="hud"></div>
+<div id="menu">
+  <h1>SWING TAG</h1>
+  <p id="msg">Stand your tablet up sideways, step back so both hands are visible.<br><br>
+  <b>Run:</b> swing your hands DOWN, one after the other<br>
+  <b>Jump:</b> swing both down together<br>
+  <b>Turn:</b> hold a hand near the left or right edge<br>
+  <b>Climb:</b> touch a block, make a FIST and pull down</p>
+  <button id="play">Play with camera</button>
+  <button id="touch" class="alt">Play with touch (test mode)</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('game'),ctx=cv.getContext('2d'),video=$('cam');
+let W,H,F;
+function resize(){W=cv.width=Math.min(innerWidth,1000);H=cv.height=Math.round(W*innerHeight/innerWidth);F=Math.max(W,H)*.6}
+addEventListener('resize',resize);resize();
+
+/* ---------- world ---------- */
+const ARENA=18, boxes=[];
+function box(x,z,w,d,h,c,y=0){boxes.push({x0:x-w/2,x1:x+w/2,z0:z-d/2,z1:z+d/2,y0:y,y1:y+h,c})}
+box(0,0,3,3,1,[150,110,70]); box(0,0,1.4,1.4,1.2,[170,125,80],1);
+box(-8,-6,3,3,2,[120,120,135]); box(8,6,3,3,2,[120,120,135]);
+box(-7,8,5,1.5,1,[160,90,70]); box(7,-8,1.5,5,1,[160,90,70]);
+for(const [x,z] of [[-12,2],[11,-1],[2,12],[-3,-12],[12,12],[-13,-13]]){
+  box(x,z,1,1,3,[110,75,45]); box(x,z,3,3,1.2,[50,140,70],3);
+}
+box(0,-ARENA-.5,ARENA*2,1,2.5,[90,80,110]); box(0,ARENA+.5,ARENA*2,1,2.5,[90,80,110]);
+box(-ARENA-.5,0,1,ARENA*2,2.5,[80,72,100]); box(ARENA+.5,0,1,ARENA*2,2.5,[80,72,100]);
+
+/* ---------- actors ---------- */
+const R=.4, TALL=1.4;
+const me={x:0,y:0,z:8,vx:0,vy:0,vz:0,yaw:Math.PI,ground:true,it:false};
+const bots=[['Zap',[240,80,80]],['Mint',[70,220,170]],['Plum',[180,100,230]]]
+  .map(([name,c])=>({name,c,x:0,y:0,z:0,vx:0,vy:0,vz:0,ground:true,it:false,wander:Math.random()*6}));
+let playing=false,timeLeft=0,safeTime=0,immune=0,flash=0,note='';
+const ROUND=90;
+
+function reset(){
+  Object.assign(me,{x:0,y:0,z:9,vx:0,vy:0,vz:0,yaw:Math.PI,it:false});
+  const spots=[[0,-9],[-10,0],[10,3]];
+  bots.forEach((b,i)=>Object.assign(b,{x:spots[i][0],z:spots[i][1],y:0,vx:0,vy:0,vz:0,it:i===0}));
+  timeLeft=ROUND;safeTime=0;immune=3;note='Zap is IT. Run!';playing=true;
+}
+
+function hits(a){
+  return boxes.find(b=>a.x+R>b.x0&&a.x-R<b.x1&&a.z+R>b.z0&&a.z-R<b.z1&&a.y+TALL>b.y0&&a.y<b.y1);
+}
+function physics(a,dt){
+  a.vy-=12*dt; a.blocked=false;
+  for(const [axis,v,lo,hi] of [['x','vx','x0','x1'],['z','vz','z0','z1']]){
+    const old=a[axis]; a[axis]+=a[v]*dt;
+    const b=hits(a);
+    if(b){a[axis]=old;a[v]=0;a.blocked=true}
+  }
+  a.ground=false;
+  const oy=a.y; a.y+=a.vy*dt;
+  const b=hits(a);
+  if(b){ if(a.vy<0){a.y=b.y1;a.ground=true}else a.y=oy; a.vy=0 }
+  if(a.y<=0){a.y=0;a.vy=0;a.ground=true}
+}
+function nearWall(a){
+  const g=.35;
+  return boxes.some(b=>a.x+R+g>b.x0&&a.x-R-g<b.x1&&a.z+R+g>b.z0&&a.z-R-g<b.z1&&a.y<b.y1+.1&&a.y+TALL>b.y0);
+}
+
+/* ---------- hands ---------- */
+const hands=[{on:false},{on:false}];
+function feed(i,x,y,fist,t){
+  const h=hands[i];
+  if(!h.on){Object.assign(h,{on:true,x,y,vy:0,fist,t,seen:t});return}
+  const dt=Math.max((t-h.t)/1000,.016);
+  const nx=h.x+(x-h.x)*.6, ny=h.y+(y-h.y)*.6;
+  h.vy=(ny-h.y)/dt; h.dy=(h.dy||0)+(ny-h.y);
+  Object.assign(h,{x:nx,y:ny,fist,t,seen:t});
+}
+let lastPush=[0,0];
+function control(dt,now){
+  let turn=0,climbing=false;
+  hands.forEach((h,i)=>{
+    if(h.on&&now-h.seen>300)h.on=false;
+    if(!h.on)return;
+    if(h.x<.18)turn+=1; if(h.x>.82)turn-=1;
+    const dy=h.dy||0; h.dy=0;
+    if(h.fist&&nearWall(me)){
+      climbing=true;
+      if(dy>0){me.vy=Math.min(dy/dt*6,4.5);me.vx+=Math.sin(me.yaw)*dy*5;me.vz+=Math.cos(me.yaw)*dy*5}
+      else me.vy=Math.max(me.vy,0);
+    } else if(dy>0&&h.vy>.5){
+      me.vx+=Math.sin(me.yaw)*dy*16; me.vz+=Math.cos(me.yaw)*dy*16;
+      if(h.vy>1.1){
+        lastPush[i]=now;
+        if(me.ground&&now-lastPush[1-i]<130){me.vy=5.5;me.ground=false}
+      }
+    }
+  });
+  me.yaw+=Math.max(-1,Math.min(1,turn))*1.8*dt;
+  if(climbing&&me.vy<=0)me.vy=12*dt;
+  const drag=Math.pow(me.ground?.08:.6,dt); me.vx*=drag; me.vz*=drag;
+  const s=Math.hypot(me.vx,me.vz); if(s>7){me.vx*=7/s;me.vz*=7/s}
+}
+
+/* ---------- bots + rules ---------- */
+function think(b,dt){
+  const itOne=me.it?me:bots.find(o=>o.it);
+  let tx,tz,speed;
+  b.wander+=dt*(Math.random()*2-1)*3;
+  if(b.it){
+    const prey=[me,...bots].filter(o=>o!==b).sort((p,q)=>Math.hypot(p.x-b.x,p.z-b.z)-Math.hypot(q.x-b.x,q.z-b.z))[0];
+    tx=prey.x-b.x;tz=prey.z-b.z;speed=immune>0?0:3.3;
+  } else if(Math.hypot(b.x-itOne.x,b.z-itOne.z)<9){
+    tx=b.x-itOne.x;tz=b.z-itOne.z;const l=Math.hypot(tx,tz)||1;
+    tx=tx/l-b.x/ARENA*.9; tz=tz/l-b.z/ARENA*.9; speed=3;
+  } else {tx=Math.sin(b.wander);tz=Math.cos(b.wander);speed=1.6}
+  let a=Math.atan2(tx,tz);
+  if(b.stuck>0){b.stuck-=dt;a+=1.6}
+  b.vx=Math.sin(a)*speed;b.vz=Math.cos(a)*speed;
+  physics(b,dt);
+  if(b.blocked){b.stuck=.6;if(b.ground)b.vy=5.5}
+}
+function rules(dt){
+  timeLeft-=dt;immune-=dt;flash-=dt;
+  if(!me.it)safeTime+=dt;
+  const all=[me,...bots], it=all.find(a=>a.it);
+  if(immune<=0){
+    const t=all.find(a=>a!==it&&Math.hypot(a.x-it.x,a.z-it.z)<1.1&&Math.abs(a.y-it.y)<1.2);
+    if(t){it.it=false;t.it=true;immune=2.5;flash=.5;
+      note=t===me?'You got tagged! Chase them!':it===me?'You tagged '+t.name+'!':t.name+' is IT'}
+  }
+  if(timeLeft<=0){
+    playing=false;
+    $('msg').innerHTML='Time! You stayed free for <b>'+Math.round(safeTime)+'</b> of '+ROUND+' seconds.<br>'+(me.it?'You ended as IT.':'You escaped!');
+    $('menu').style.display='flex';
+  }
+}
+
+/* ---------- drawing ---------- */
+function toCam(p){
+  const x=p[0]-me.x,y=p[1]-(me.y+1.2),z=p[2]-me.z,s=Math.sin(me.yaw),c=Math.cos(me.yaw);
+  return [-x*c+z*s, y, x*s+z*c];
+}
+function poly(pts,fill){
+  const q=pts.map(toCam),out=[],N=.1;
+  for(let i=0;i<q.length;i++){
+    const a=q[i],b=q[(i+1)%q.length];
+    if(a[2]>N)out.push(a);
+    if((a[2]>N)!==(b[2]>N)){const t=(N-a[2])/(b[2]-a[2]);out.push([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,N])}
+  }
+  if(out.length<3)return;
+  ctx.beginPath();
+  out.forEach((p,i)=>ctx[i?'lineTo':'moveTo'](W/2+p[0]/p[2]*F,H/2-p[1]/p[2]*F));
+  ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+}
+const rgb=(c,k)=>`rgb(${c[0]*k|0},${c[1]*k|0},${c[2]*k|0})`;
+/* faces are collected then painted far to near */
+function faces(b,list){
+  const {x0,x1,y0,y1,z0,z1,c}=b, ex=me.x,ey=me.y+1.2,ez=me.z;
+  const add=(pts,k)=>{
+    /* split big faces so depth sorting stays correct */
+    const [A,B,C,D]=pts, len=(p,q)=>Math.hypot(p[0]-q[0],p[1]-q[1],p[2]-q[2]);
+    const nu=Math.ceil(len(A,B)/4),nv=Math.ceil(len(A,D)/4);
+    const at=(u,v)=>[0,1,2].map(i=>A[i]+(B[i]-A[i])*u+(D[i]-A[i])*v);
+    for(let i=0;i<nu;i++)for(let j=0;j<nv;j++){
+      const q=[at(i/nu,j/nv),at((i+1)/nu,j/nv),at((i+1)/nu,(j+1)/nv),at(i/nu,(j+1)/nv)];
+      const m=at((i+.5)/nu,(j+.5)/nv);
+      list.push({d:Math.hypot(m[0]-ex,m[1]-ey,m[2]-ez),f:()=>poly(q,rgb(c,k))});
+    }
+  };
+  if(ex<x0)add([[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0]],.7);
+  if(ex>x1)add([[x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0]],.7);
+  if(ez<z0)add([[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0]],.85);
+  if(ez>z1)add([[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]],.85);
+  if(ey>y1)add([[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]],1.1);
+  if(ey<y0)add([[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1]],.5);
+}
+function critter(b,list){
+  const p=toCam([b.x,b.y+.7,b.z]); if(p[2]<.3)return;
+  list.push({d:Math.hypot(b.x-me.x,b.y+.7-me.y-1.2,b.z-me.z),f:()=>{
+    const s=F/p[2],x=W/2+p[0]*s,y=H/2-p[1]*s, col=b.it?[255,120,0]:b.c;
+    const dot=(dx,dy,r,c)=>{ctx.beginPath();ctx.arc(x+dx*s,y+dy*s,r*s,0,7);ctx.fillStyle=c;ctx.fill()};
+    dot(0,.25,.45,rgb(col,.85)); dot(0,-.35,.38,rgb(col,1));
+    for(const k of [-1,1]){dot(k*.14,-.42,.11,'#fff');dot(k*.14,-.42,.05,'#000');dot(k*.55,.3+Math.sin(performance.now()/120)*.1*k,.14,rgb(col,.6))}
+    ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='bold '+Math.max(12,.22*s|0)+'px sans-serif';
+    ctx.fillText(b.it?b.name+' (IT)':b.name,x,y-.85*s);
+  }});
+}
+function draw(){
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#3a7bd5');g.addColorStop(.5,'#bfe3ff');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  for(let x=-ARENA;x<ARENA;x+=4)for(let z=-ARENA;z<ARENA;z+=4)
+    poly([[x,0,z],[x+4,0,z],[x+4,0,z+4],[x,0,z+4]],((x+z+2*ARENA)/4)%2?'#4f9d4a':'#5cae55');
+  const list=[];boxes.forEach(b=>faces(b,list));bots.forEach(b=>critter(b,list));
+  list.sort((a,b)=>b.d-a.d).forEach(o=>o.f());
+  hands.forEach(h=>{ if(!h.on)return;
+    const x=h.x*W,y=h.y*H,r=Math.min(W,H)*.06;
+    ctx.fillStyle=me.it?'#ff8a00':'#ffd23f';ctx.strokeStyle='#222';ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(x,y,h.fist?r*.8:r,0,7);ctx.fill();ctx.stroke();
+    if(!h.fist)for(let i=-1.5;i<=1.5;i++){ctx.beginPath();ctx.arc(x+i*r*.55,y-r*1.15,r*.28,0,7);ctx.fill();ctx.stroke()}
+  });
+  if(flash>0){ctx.fillStyle=`rgba(255,120,0,${flash})`;ctx.fillRect(0,0,W,H)}
+}
+
+/* ---------- camera ---------- */
+let tracker=null,lastVideo=-1;
+async function startCamera(){
+  if(!navigator.mediaDevices)throw new Error('Camera needs an https:// link');
+  const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:320,height:240},audio:false});
+  video.srcObject=stream;await video.play();video.style.display='block';
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {HandLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+  const opts=delegate=>({baseOptions:{delegate,modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:2});
+  try{tracker=await HandLandmarker.createFromOptions(files,opts('GPU'))}
+  catch(e){tracker=await HandLandmarker.createFromOptions(files,opts('CPU'))}
+}
+function track(now){
+  if(!tracker||video.currentTime===lastVideo)return;
+  lastVideo=video.currentTime;
+  const found=tracker.detectForVideo(video,now).landmarks.map(p=>{
+    const d=i=>Math.hypot(p[i].x-p[0].x,p[i].y-p[0].y);
+    return {x:1-p[9].x,y:p[9].y,fist:[8,12,16,20].filter(i=>d(i)<d(i-2)).length>=3};
+  });
+  /* keep each hand in the same slot from frame to frame */
+  const cost=(f,i)=>hands[i].on?Math.hypot(f.x-hands[i].x,f.y-hands[i].y):Math.abs(f.x-(i?.75:.25));
+  let slots=[0,1];
+  if(found.length===2){ if(cost(found[0],1)+cost(found[1],0)<cost(found[0],0)+cost(found[1],1))slots=[1,0] }
+  else if(found.length===1) slots=[cost(found[0],0)<=cost(found[0],1)?0:1];
+  found.forEach((f,k)=>feed(slots[k],f.x,f.y,f.fist,now));
+}
+
+/* ---------- touch test mode ---------- */
+let touchMode=false;const fingers={};
+cv.addEventListener('pointerdown',e=>{if(!touchMode)return;const i=e.clientX<innerWidth/2?0:1;fingers[e.pointerId]={i,x:e.clientX,y:e.clientY};hands[i].on=false});
+cv.addEventListener('pointermove',e=>{const f=fingers[e.pointerId];if(f){f.x=e.clientX;f.y=e.clientY}});
+for(const n of ['pointerup','pointercancel'])addEventListener(n,e=>{delete fingers[e.pointerId]});
+
+/* ---------- loop ---------- */
+let last=performance.now();
+function loop(now){
+  const dt=Math.max(.001,Math.min((now-last)/1000,.05));last=now;
+  if(touchMode)for(const f of Object.values(fingers))feed(f.i,f.x/innerWidth,f.y/innerHeight,nearWall(me),now);
+  else track(now);
+  if(playing){
+    control(dt,now);physics(me,dt);bots.forEach(b=>think(b,dt));rules(dt);
+    const seeing=hands.filter(h=>h.on).length;
+    $('hud').innerHTML=`Time ${Math.ceil(timeLeft)} &nbsp; Free ${Math.round(safeTime)}s<br>${note}`+(!touchMode&&!seeing?'<br>Show me your hands!':'');
+  }
+  draw();requestAnimationFrame(loop);
+}
+function begin(){$('menu').style.display='none';reset()}
+$('play').onclick=async()=>{
+  touchMode=false;
+  if(!tracker){
+    $('play').disabled=true;$('play').textContent='Loading hand tracking...';
+    try{await startCamera()}
+    catch(e){$('msg').textContent='Could not start the camera: '+e.message+'. Open this from an https:// link in Chrome and tap Allow. You need internet too.';
+      $('play').disabled=false;$('play').textContent='Try again';return}
+    $('play').disabled=false;
+  }
+  $('play').textContent='Play with camera';begin();
+};
+$('touch').onclick=()=>{touchMode=true;hands.forEach(h=>h.on=false);begin()};
+bots.forEach((b,i)=>{b.x=(i-1)*4;b.z=-4});
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
